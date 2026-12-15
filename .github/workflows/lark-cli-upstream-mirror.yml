@@ -4,14 +4,11 @@ on:
   schedule:
     - cron: "41 3 * * *"
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/lark-cli-upstream-mirror.yml"
 
+# The sync job uses a repository-scoped fine-grained PAT because GitHub's
+# built-in GITHUB_TOKEN cannot create/update upstream tag refs containing workflow files.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: lark-cli-upstream-mirror
@@ -19,27 +16,35 @@ concurrency:
 
 jobs:
   mirror:
-    if: github.repository == 'JonHans88/lark-cli' && github.ref == 'refs/heads/main'
+    if: github.repository == 'JonHans88/lark-cli'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Validate repository sync credential
+        shell: bash
+        env:
+          UPSTREAM_SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$UPSTREAM_SYNC_TOKEN" ]]; then
+            echo "::error::Missing Actions secret UPSTREAM_SYNC_TOKEN. Add a fine-grained PAT restricted to this repository with Contents: read/write and Workflows: read/write, then run this workflow manually."
+            exit 1
+          fi
+
       - name: Checkout mirror control branch
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: true
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
 
-      - name: Fetch official upstream main and version tags
+      - name: Fetch official upstream main and tags
         shell: bash
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/larksuite/cli.git
-          git fetch upstream --prune '+refs/heads/main:refs/remotes/upstream/main'
-          # Keep upstream tags in a separate local namespace. Do not push tag refs:
-          # GitHub blocks GITHUB_TOKEN from creating tags whose commits contain workflow files.
-          git for-each-ref --format='delete %(refname)' refs/tags/upstream | git update-ref --stdin
-          git fetch upstream '+refs/tags/*:refs/tags/upstream/*'
+          git fetch upstream --prune '+refs/heads/main:refs/remotes/upstream/main' --tags
 
       - name: Update upstream-main snapshot
         shell: bash
@@ -53,93 +58,31 @@ jobs:
           test "$expected" = "$actual"
           echo "Verified upstream-main at $actual"
 
-      - name: Preserve stable release snapshots
+      - name: Mirror upstream version tags
         shell: bash
         run: |
           set -euo pipefail
-          refspecs=()
-          while IFS= read -r tag; do
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-            commit="$(git rev-parse "refs/tags/upstream/$tag^{commit}")"
-            refspecs+=("$commit:refs/heads/upstream-releases/$tag")
-          done < <(git for-each-ref --format='%(refname:strip=3)' refs/tags/upstream | sort -V)
-
-          if (("${#refspecs[@]}" > 0)); then
-            # Release branches are immutable snapshots. No force update and no deletion.
-            git push origin "${refspecs[@]}"
-          fi
-
-          expected="$(git rev-parse 'refs/tags/upstream/v1.0.101^{commit}')"
-          actual="$(git ls-remote origin refs/heads/upstream-releases/v1.0.101 | awk '{print $1}')"
+          # Tags are mirrored without force; a moved upstream tag stops the run for review.
+          git push origin --tags
+          expected="$(git rev-parse 'refs/tags/v1.0.101^{commit}')"
+          actual="$(git ls-remote origin refs/tags/v1.0.101 | awk '{print $1}')"
           test -n "$actual"
           test "$expected" = "$actual"
-          echo "Verified stable release snapshot v1.0.101 at $actual"
-
-      - name: Update upstream tag index
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import pathlib
-          import re
-          import subprocess
-
-          refs = subprocess.check_output(
-              ["git", "for-each-ref", "--format=%(refname:strip=3)", "refs/tags/upstream"],
-              text=True,
-          ).splitlines()
-
-          tags = []
-          for name in sorted(refs):
-              commit = subprocess.check_output(
-                  ["git", "rev-parse", f"refs/tags/upstream/{name}^{{commit}}"],
-                  text=True,
-              ).strip()
-              tags.append({
-                  "name": name,
-                  "commit": commit,
-                  "stable": bool(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", name)),
-              })
-
-          payload = {
-              "upstream": "https://github.com/larksuite/cli",
-              "source_branch": "main",
-              "mirror_branch": "upstream-main",
-              "stable_release_branch_prefix": "upstream-releases/",
-              "git_tag_refs_mirrored": False,
-              "tag_ref_note": "Tag names and commit SHAs are indexed here; stable release commits are preserved as upstream-releases/* branches.",
-              "tags": tags,
-          }
-          path = pathlib.Path("mirror-metadata/upstream-tags.json")
-          path.parent.mkdir(parents=True, exist_ok=True)
-          path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          print(f"Wrote {len(tags)} upstream tag records.")
-          PY
-
-          if ! git diff --quiet -- mirror-metadata/upstream-tags.json; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add mirror-metadata/upstream-tags.json
-            git commit -m "chore: update upstream tag index"
-            git push origin HEAD:main
-          else
-            echo "Upstream tag index unchanged."
-          fi
+          echo "Verified stable tag v1.0.101 at $actual"
 
       - name: Publish mirror summary
         shell: bash
         run: |
           set -euo pipefail
           commit="$(git rev-parse refs/remotes/upstream/main)"
-          count="$(python3 -c 'import json; print(len(json.load(open("mirror-metadata/upstream-tags.json"))["tags"]))')"
+          tag_count="$(git for-each-ref --format='%(refname)' refs/tags | wc -l | tr -d ' ')"
           {
             echo "## Lark CLI upstream mirror"
             echo
             echo "- Upstream: larksuite/cli"
             echo "- Branch snapshot: upstream-main"
             echo "- Main commit: $commit"
-            echo "- Stable release snapshots: upstream-releases/*"
-            echo "- Upstream tag records: $count"
+            echo "- Mirrored Git tags: $tag_count"
+            echo "- Stable tag checked: v1.0.101"
             echo "- Automatic installation or execution: disabled"
           } >> "$GITHUB_STEP_SUMMARY"
