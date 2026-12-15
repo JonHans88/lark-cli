@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "41 3 * * *"
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/lark-cli-upstream-mirror.yml"
 
 # The sync job uses a repository-scoped fine-grained PAT because GitHub's
 # built-in GITHUB_TOKEN cannot create/update upstream tag refs containing workflow files.
