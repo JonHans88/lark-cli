@@ -12,6 +12,8 @@ on:
 
 permissions:
   contents: write
+  # Required because upstream version tags can point at commits containing .github/workflows files.
+  workflows: write
 
 concurrency:
   group: lark-cli-upstream-mirror
@@ -66,10 +68,10 @@ jobs:
           {
             echo "## Lark CLI upstream mirror"
             echo
-            echo "- Upstream: `larksuite/cli`"
-            echo "- Branch: `upstream-main`"
-            echo "- Commit: `$commit`"
-            echo "- Stable tag checked: `v1.0.101`"
+            echo "- Upstream: larksuite/cli"
+            echo "- Branch: upstream-main"
+            echo "- Commit: $commit"
+            echo "- Stable tag checked: v1.0.101"
             echo "- Tag deletion: disabled"
             echo "- Automatic installation or execution: disabled"
           } >> "$GITHUB_STEP_SUMMARY"
